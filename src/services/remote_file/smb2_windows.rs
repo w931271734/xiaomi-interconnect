@@ -13,7 +13,7 @@ use ::smb::{
     Client, ClientConfig, CreateDisposition, CreateOptions, DirAccessMask, File, FileAccessMask,
     FileAttributes, FileBasicInformation, FileCreateArgs, FileDirectoryInformation,
     FileDispositionInformation, FileEndOfFileInformation, FileFsFullSizeInformation,
-    FileFsSizeInformation, FileRenameInformation, FileTime, GetLen, ReadAt, Resource,
+    FileFsSizeInformation, FileRenameInformation, GetLen, ReadAt, Resource,
     ResourceHandle, Status, UncPath, WriteAt,
 };
 
@@ -449,8 +449,8 @@ impl RemoteFsBackend for WindowsSmbBackend {
                     ),
                     Err(_) => (
                         false,
-                        filetime_ticks_to_unix_secs(*FileTime::from(h.created())),
-                        filetime_ticks_to_unix_secs(*FileTime::from(h.modified())),
+                        h.created().assume_utc().unix_timestamp(),
+                        h.modified().assume_utc().unix_timestamp(),
                         0,
                     ),
                 },
