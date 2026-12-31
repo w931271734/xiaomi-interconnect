@@ -199,6 +199,11 @@ fn main() {
         .clone()
         .unwrap_or_else(paths::default_data_directory);
 
+    // 自定义通知流转订阅清单（可选）：数据目录下的 notify_apps.txt，首次启动生成空白模板。
+    let notify_apps_path = data_dir.join(services::notify_trans::CUSTOM_SUBSCRIPTION_FILE_NAME);
+    services::notify_trans::ensure_custom_subscription_template(&notify_apps_path);
+    services::notify_trans::set_custom_subscription_file(notify_apps_path);
+
     // 必须在派生日志线程、Tokio 运行时或初始化 GPUI 前的单线程阶段处理 `--compat-render`。
     if parsed.compat_render
         && matches!(

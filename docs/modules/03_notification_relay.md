@@ -286,3 +286,12 @@ RUST_LOG=info,xiaomi_interconnect::services::notify_trans=debug ./target/release
 1. 在手机上打开「跨设备通知流转」，确认桌面日志出现 `exc_key` → `key_callback` → `ack_key` → `sub`。
 2. 手机端允许授权后，观察 `notify_trans.status` 的 `phase` 变为 `ready`。
 3. 给手机发一条短信/微信，确认桌面弹出通知且历史列表新增条目，图标为应用真实图标或首字占位。
+
+## 4.7 自定义订阅清单（`notify_apps.txt`）
+
+数据目录（Windows 为 `%LOCALAPPDATA%\XiaomiInterconnect`，macOS 为 `~/Library/Application Support/XiaomiInterconnect`，Linux 为 `~/.local/share/clipboard-sync`）下的可选文件 `notify_apps.txt` 用于追加订阅应用：
+
+- 每行一个 Android 包名，`#` 之后为注释，也支持逗号、分号或空白分隔；首次启动会自动生成带说明的空白模板。
+- 启动时读取路径；每次构造订阅列表（局域网 `sub`/`un_sub`、`sub_callback` 校验与云端 MiPush 订阅）时重新读取文件内容，修改后在「设置 → 设备互联」关闭再开启「通知流转」即可重新握手生效。
+- 自定义包名与内置 14 个应用合并并按大小写不敏感去重，最多追加 512 个；非法包名被忽略。
+- 手机端仍会按自身的跨设备通知权限与应用开关逐项判定，未安装或被拒绝的应用返回非 0 `resultCode`，不影响其他应用。

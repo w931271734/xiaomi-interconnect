@@ -32,7 +32,7 @@ pub(crate) mod session_activity;
 use crate::host::lock_policy::{CacheMutex, CriticalMutex, LatchMutex};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +40,44 @@ use crate::services::{service_mask, InterconnectService};
 
 /// MessageCenter 主题名（对应 `NotifTransConstants.TOPIC`）。
 pub const TOPIC: &str = "notifi_trans";
+
+/// 数据目录下可选的自定义通知订阅清单文件名（每行一个应用包名，UTF-8 文本）。
+pub const CUSTOM_SUBSCRIPTION_FILE_NAME: &str = "notify_apps.txt";
+
+/// 自定义订阅清单允许的最大包名数量，避免异常文件把订阅请求撑得过大。
+const MAX_CUSTOM_SUBSCRIPTION_PACKAGES: usize = 512;
+
+/// 自定义订阅清单路径，由程序启动时根据数据目录设置；未设置时只使用内置列表。
+static CUSTOM_SUBSCRIPTION_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// 设置自定义订阅清单路径。只接受首次调用，后续调用被忽略。
+pub fn set_custom_subscription_file(path: PathBuf) {
+    let _ = CUSTOM_SUBSCRIPTION_FILE.set(path);
+}
+
+/// 首次启动时在数据目录生成带说明的空白自定义订阅清单，方便用户直接编辑。
+/// 已存在或无法写入时静默跳过，不影响通知流转功能。
+pub fn ensure_custom_subscription_template(path: &std::path::Path) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let template = "\
+# 自定义通知流转订阅应用列表
+# 每行写一个应用包名；也支持用逗号或空格分隔；# 之后的内容视为注释。
+# 修改后请在「设置 → 设备互联」关闭再开启「通知流转」，或重启应用并重新连接手机。
+# 查询包名：手机「设置 → 应用设置 → 应用管理 → 应用信息」，
+# 或手机开启 USB 调试后执行 adb shell pm list packages -3。
+#
+# 示例（去掉行首 # 生效）：
+# com.ss.android.ugc.aweme
+# com.jingdong.app.mall
+# org.telegram.messenger
+";
+    let _ = std::fs::write(path, template);
+}
 
 /// 通知流转结果状态码（对应 `NotificationTransServiceImpl` 与 `SubscriptionManager`）。
 pub const RESULT_FAIL: i32 = 0;
@@ -893,6 +931,8 @@ impl NotifyTransService {
 
 
     /// 构造 PC 连接手机 `notifi_trans` 主题时默认订阅的应用列表。
+    ///
+    /// 除内置常用应用外，还会合并数据目录 `notify_apps.txt` 中的自定义包名。
     pub fn default_subscription_app_list() -> Vec<serde_json::Value> {
         let default_packages = [
             "com.android.incallui",
@@ -910,10 +950,8 @@ impl NotifyTransService {
             "com.taobao.taobao",
             "tv.danmaku.bili",
         ];
-        default_packages
-            .iter()
-            .map(|pkg| serde_json::json!({ "packageName": *pkg, "firstInstallTime": 0 }))
-            .collect()
+        let custom = custom_subscription_packages();
+        build_subscription_app_list(&default_packages, &custom)
     }
 
     pub fn build_client_query_packet() -> Vec<u8> {
@@ -1013,3 +1051,117 @@ impl InterconnectService for NotifyTransService {
 
 }
 
+
+/// 读取并解析数据目录中的自定义订阅清单；未配置或读取失败时返回空列表。
+fn custom_subscription_packages() -> Vec<String> {
+    let Some(path) = CUSTOM_SUBSCRIPTION_FILE.get() else {
+        return Vec::new();
+    };
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_custom_subscription_packages(&raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            tracing::debug!(path = %path.display(), %err, "无法读取自定义通知订阅清单");
+            Vec::new()
+        }
+    }
+}
+
+/// 解析自定义订阅清单文本：每行一个包名，`#` 起为注释，也接受逗号、分号或空白分隔。
+fn parse_custom_subscription_packages(raw: &str) -> Vec<String> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut packages = Vec::new();
+    let mut seen = HashSet::new();
+    for line in raw.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        for token in line.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+            let pkg = token.trim();
+            if pkg.is_empty() || !is_valid_package_name(pkg) {
+                continue;
+            }
+            if seen.insert(pkg.to_ascii_lowercase()) {
+                packages.push(pkg.to_owned());
+                if packages.len() >= MAX_CUSTOM_SUBSCRIPTION_PACKAGES {
+                    return packages;
+                }
+            }
+        }
+    }
+    packages
+}
+
+/// 校验 Android 包名形态，过滤掉明显无效或误粘贴的文本。
+fn is_valid_package_name(pkg: &str) -> bool {
+    pkg.len() <= 255
+        && pkg.contains('.')
+        && !pkg.starts_with('.')
+        && !pkg.ends_with('.')
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+}
+
+/// 合并内置默认列表与自定义列表，按大小写不敏感去重并保持先后顺序。
+fn build_subscription_app_list(
+    default_packages: &[&str],
+    custom_packages: &[String],
+) -> Vec<serde_json::Value> {
+    let mut seen = HashSet::new();
+    let mut list = Vec::with_capacity(default_packages.len() + custom_packages.len());
+    for pkg in default_packages
+        .iter()
+        .copied()
+        .chain(custom_packages.iter().map(String::as_str))
+    {
+        if seen.insert(pkg.to_ascii_lowercase()) {
+            list.push(serde_json::json!({ "packageName": pkg, "firstInstallTime": 0 }));
+        }
+    }
+    list
+}
+
+#[cfg(test)]
+mod custom_subscription_tests {
+    use super::*;
+
+    #[test]
+    fn parses_package_names_with_comments_and_separators() {
+        let raw = "\u{feff}# 注释\ncom.example.chat\n  com.foo.bar  # 行内注释\ncom.ss.android.ugc.aweme, com.jingdong.app.mall; com.a.b\ninvalid\ncom.example.chat\n";
+        assert_eq!(
+            parse_custom_subscription_packages(raw),
+            vec![
+                "com.example.chat".to_string(),
+                "com.foo.bar".to_string(),
+                "com.ss.android.ugc.aweme".to_string(),
+                "com.jingdong.app.mall".to_string(),
+                "com.a.b".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_appends_custom_packages_without_duplicating_defaults() {
+        let custom = vec!["com.tencent.mm".to_string(), "com.example.chat".to_string()];
+        let merged = build_subscription_app_list(&["com.tencent.mm", "com.android.mms"], &custom);
+        let names: Vec<_> = merged
+            .iter()
+            .filter_map(|app| app.get("packageName").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["com.tencent.mm", "com.android.mms", "com.example.chat"]
+        );
+    }
+
+    #[test]
+    fn caps_custom_packages() {
+        let raw = (0..(MAX_CUSTOM_SUBSCRIPTION_PACKAGES + 10))
+            .map(|i| format!("com.example.app{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            parse_custom_subscription_packages(&raw).len(),
+            MAX_CUSTOM_SUBSCRIPTION_PACKAGES
+        );
+    }
+}
