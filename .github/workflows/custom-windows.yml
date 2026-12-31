@@ -1,0 +1,68 @@
+name: Build Custom Windows Package
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - custom-notify-apps
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build Windows release binary
+        shell: bash
+        env:
+          CLIPBOARD_SYNC_BUILD_ID: custom-notify-apps+${{ github.sha }}
+        run: |
+          cargo build --release --locked --bin xiaomi_interconnect
+
+      - name: Package Windows zip
+        shell: powershell
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $name = "xiaomi-interconnect-custom-$version-windows-x64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/release/xiaomi_interconnect.exe" "dist/$name/"
+          $readme = @(
+            "Xiaomi Interconnect (custom notification subscriptions) $version",
+            "",
+            "Run xiaomi_interconnect.exe directly.",
+            "Custom notification apps: write one Android package name per line into notify_apps.txt in the data directory.",
+            "Windows data directory: %LOCALAPPDATA%\XiaomiInterconnect\notify_apps.txt",
+            "A template is created on first launch; after editing, toggle Notification Relay off/on in Settings -> Interconnect."
+          ) -join "`r`n"
+          $readme | Out-File -FilePath "dist/$name/README.txt" -Encoding utf8
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -FilePath "dist/$name.zip.sha256" -Encoding ascii
+
+      - name: Upload Windows zip artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: xiaomi-interconnect-custom-windows-x64
+          path: |
+            dist/xiaomi-interconnect-custom-*-windows-x64.zip
+            dist/xiaomi-interconnect-custom-*-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
